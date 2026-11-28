@@ -1,0 +1,4 @@
+{
+  "$comment": "Firebase Auth user IDs of Catgram admins. Find a UID in Firebase console > Authentication > Users. After editing, run `npm run sync-admins` (also runs automatically on `firebase deploy`) so the security rules pick up the change.",
+  "admins": []
+}

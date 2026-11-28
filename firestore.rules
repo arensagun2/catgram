@@ -1,0 +1,346 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users            Document ID: Firebase Auth uid
+//   PUBLIC profile only. Never store email or other personal info here.
+//   - name: string (required, immutable, random "AdjectiveNoun1234")
+//   - about: string (required, 0-300 chars, editable by owner)
+//   - createdAt: timestamp (required, immutable, server time)
+//
+// Collection: posts            Document ID: auto
+//   - authorUid: string (required, immutable)
+//   - authorName: string (required, immutable, must equal users/{uid}.name)
+//   - catName: string (required, 1-40) - names of the cats in the post
+//   - catIds: list<string> (required, 1-10) - ids of the author's cats
+//   - description: string (required, 0-1000)
+//   - media: list<map{url,path,type}> (required, 1-10 items)
+//   - likes: list<uid> (required, each user may only add/remove their own uid)
+//   - keywords: list<string> (required, <= 250, used for search)
+//   - createdAt: timestamp (required, immutable, server time)
+//   - updatedAt: timestamp (required, server time)
+//
+// Subcollection: users/{uid}/cats/{catId}   PUBLIC cat profiles
+//   - name: string (1-40), breed / coat: string (0-40), eyeColor: string (0-30)
+//   - sex: 'female' | 'male' | 'unknown', birthMonth: '' or 'YYYY-MM'
+//   - lifestyle: '' | 'indoor' | 'outdoor' | 'both', traits: list<string> (<= 6)
+//   - bio: string (0-300), photo: null or map{url, path under cats/{uid}/}
+//   - createdAt (immutable), updatedAt: timestamp (server time)
+//
+// Subcollection: posts/{postId}/comments   Document ID: auto
+//   - postId: string (required, equals parent id)
+//   - authorUid, authorName: string (required, immutable)
+//   - text: string (required, 1-500)
+//   - likes, dislikes: list<uid> (each user may only toggle their own uid)
+//   - createdAt: timestamp (required, server time)
+//
+// Collection: bans             Document ID: banned user's uid   (admin-written)
+//   - until: timestamp, reason: string, by: admin uid, createdAt: timestamp
+//   - deleted: bool (optional, true when an admin removed the account)
+//
+// Collection: reports          Document ID: "{reporterUid}_{targetType}_{targetId}"
+//   - reporterUid, targetType ('post'|'comment'|'user'), targetId, targetUid,
+//     postId ('' for users), reason, details (0-500), createdAt
+//   Readable only by admins. The deterministic id allows one report per
+//   user per target.
+//
+// Collection: conversations    Document ID: "{uidA}_{uidB}" (uids sorted)   PRIVATE
+//   Only the two members can read or write. Admins cannot read them.
+//   - members: list<uid> (exactly the two ids from the document id)
+//   - memberNames: map<uid, name> (names at the time the chat started)
+//   - lastMessage: string (0-200, preview), lastSenderUid: string
+//   - reads: map<uid, timestamp> (each member updates only their own entry)
+//   - createdAt, updatedAt: timestamp
+// Subcollection: conversations/{id}/messages   (immutable once sent)
+//   - senderUid: string, text: string (1-1000), createdAt: timestamp
+//
+// Admins are listed in admins.json and copied into adminUids() below by
+// `npm run sync-admins` (runs automatically before `firebase deploy`).
+// Admins moderate; they can like and comment but cannot create posts.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ADMINS:BEGIN (generated from admins.json by scripts/sync-admins.mjs; do not edit by hand)
+    function adminUids() { return []; }
+    // ADMINS:END
+
+    // ---------------- Helpers ----------------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function isAdmin() { return signedIn() && uid() in adminUids(); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function changedKeys() { return incoming().diff(existing()).affectedKeys(); }
+    function strLen(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+
+    function banDoc() { return /databases/$(database)/documents/bans/$(uid()); }
+    function isBanned() { return exists(banDoc()) && get(banDoc()).data.until > request.time; }
+    // Signed in and not currently restricted by an admin.
+    function canAct() { return signedIn() && !isBanned(); }
+
+    function postDoc(postId) { return /databases/$(database)/documents/posts/$(postId); }
+
+    function myProfileName() {
+      return get(/databases/$(database)/documents/users/$(uid())).data.name;
+    }
+
+    // A uid list may only gain or lose the caller's own uid, with no duplicates.
+    function onlySelfToggled(field) {
+      let before = existing()[field].toSet();
+      let after = incoming()[field].toSet();
+      return incoming()[field] is list
+        && incoming()[field].size() == after.size()
+        && after.difference(before).hasOnly([uid()])
+        && before.difference(after).hasOnly([uid()]);
+    }
+
+    // ---------------- Validators (used on create AND update) ----------------
+    function isValidUser(d) {
+      return d.keys().hasOnly(['name', 'about', 'createdAt'])
+        && d.keys().hasAll(['name', 'about', 'createdAt'])
+        && d.name is string && d.name.matches('^[A-Z][a-z]+[A-Z][a-z]+[0-9]{4}$')
+        && strLen(d.about, 0, 300)
+        && d.createdAt is timestamp;
+    }
+
+    function isValidCat(d, userId) {
+      return d.keys().hasOnly(['name', 'breed', 'coat', 'eyeColor', 'sex', 'birthMonth', 'lifestyle', 'traits', 'bio', 'photo', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['name', 'breed', 'coat', 'eyeColor', 'sex', 'birthMonth', 'lifestyle', 'traits', 'bio', 'photo', 'createdAt', 'updatedAt'])
+        && strLen(d.name, 1, 40)
+        && strLen(d.breed, 0, 40)
+        && strLen(d.coat, 0, 40)
+        && strLen(d.eyeColor, 0, 30)
+        && d.sex in ['female', 'male', 'unknown']
+        && d.birthMonth is string && (d.birthMonth == '' || d.birthMonth.matches('^[0-9]{4}-[0-9]{2}$'))
+        && d.lifestyle in ['', 'indoor', 'outdoor', 'both']
+        && d.traits is list && d.traits.size() <= 6
+        && strLen(d.bio, 0, 300)
+        && (d.photo == null || (d.photo is map
+              && d.photo.keys().hasOnly(['url', 'path'])
+              && d.photo.url is string
+              && d.photo.path is string && d.photo.path.matches('^cats/' + userId + '/.*')))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidPost(d) {
+      return d.keys().hasOnly(['authorUid', 'authorName', 'catName', 'catIds', 'description', 'media', 'likes', 'keywords', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['authorUid', 'authorName', 'catName', 'catIds', 'description', 'media', 'likes', 'keywords', 'createdAt', 'updatedAt'])
+        && d.catIds is list && d.catIds.size() >= 1 && d.catIds.size() <= 10
+        && d.authorUid is string
+        && d.authorName is string
+        && strLen(d.catName, 1, 40)
+        && strLen(d.description, 0, 1000)
+        && d.media is list && d.media.size() >= 1 && d.media.size() <= 10
+        && d.likes is list
+        && d.keywords is list && d.keywords.size() <= 250
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidComment(d, postId) {
+      return d.keys().hasOnly(['postId', 'authorUid', 'authorName', 'text', 'likes', 'dislikes', 'createdAt'])
+        && d.keys().hasAll(['postId', 'authorUid', 'authorName', 'text', 'likes', 'dislikes', 'createdAt'])
+        && d.postId == postId
+        && d.authorUid is string
+        && d.authorName is string
+        && strLen(d.text, 1, 500)
+        && d.likes is list
+        && d.dislikes is list
+        && d.createdAt is timestamp;
+    }
+
+    function isValidBan(d) {
+      return d.keys().hasOnly(['until', 'reason', 'by', 'createdAt', 'deleted'])
+        && d.keys().hasAll(['until', 'reason', 'by', 'createdAt'])
+        && d.until is timestamp
+        && strLen(d.reason, 0, 300)
+        && d.by == uid()
+        && d.createdAt == request.time
+        && (!('deleted' in d) || d.deleted is bool);
+    }
+
+    function isValidConversation(d, convId) {
+      return d.keys().hasOnly(['members', 'memberNames', 'lastMessage', 'lastSenderUid', 'reads', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['members', 'memberNames', 'lastMessage', 'lastSenderUid', 'reads', 'createdAt', 'updatedAt'])
+        && d.members is list && d.members.size() == 2
+        && d.members[0] < d.members[1]
+        && convId == d.members[0] + '_' + d.members[1]
+        && d.memberNames is map && d.memberNames.keys().hasOnly(d.members)
+        && strLen(d.lastMessage, 0, 200)
+        && d.lastSenderUid in d.members
+        && d.reads is map && d.reads.keys().hasOnly(d.members)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidMessage(d) {
+      return d.keys().hasOnly(['senderUid', 'text', 'createdAt'])
+        && d.keys().hasAll(['senderUid', 'text', 'createdAt'])
+        && d.senderUid is string
+        && strLen(d.text, 1, 1000)
+        && d.createdAt is timestamp;
+    }
+
+    function isValidReport(d) {
+      return d.keys().hasOnly(['reporterUid', 'targetType', 'targetId', 'targetUid', 'postId', 'reason', 'details', 'createdAt'])
+        && d.keys().hasAll(['reporterUid', 'targetType', 'targetId', 'targetUid', 'postId', 'reason', 'details', 'createdAt'])
+        && d.targetType in ['post', 'comment', 'user']
+        && strLen(d.targetId, 1, 128)
+        && strLen(d.targetUid, 1, 128)
+        && strLen(d.postId, 0, 128)
+        && d.reason in ['spam', 'inappropriate', 'harassment', 'not_a_cat', 'other']
+        && strLen(d.details, 0, 500)
+        && d.createdAt == request.time;
+    }
+
+    // ---------------- Collections ----------------
+
+    // Public profiles (no personal info is ever stored here).
+    match /users/{userId} {
+      allow read: if true;
+      allow create: if canAct() && uid() == userId
+        && isValidUser(incoming())
+        && incoming().about == ''
+        && incoming().createdAt == request.time;
+      allow update: if canAct() && uid() == userId
+        && isValidUser(incoming())
+        && changedKeys().hasOnly(['about']);
+      allow delete: if isAdmin();
+
+      // A user's cats. Admins can't add cats (they don't post) but can delete them.
+      match /cats/{catId} {
+        allow read: if true;
+        allow create: if canAct() && !isAdmin() && uid() == userId
+          && isValidCat(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if canAct() && uid() == userId
+          && isValidCat(incoming(), userId)
+          && !changedKeys().hasAny(['createdAt'])
+          && incoming().updatedAt == request.time;
+        allow delete: if signedIn() && (uid() == userId || isAdmin());
+      }
+    }
+
+    match /posts/{postId} {
+      allow read: if true;
+
+      allow create: if canAct() && !isAdmin()
+        && isValidPost(incoming())
+        && incoming().authorUid == uid()
+        && incoming().authorName == myProfileName()
+        && incoming().likes.size() == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if canAct() && isValidPost(incoming()) && (
+        // The author edits the content.
+        (uid() == existing().authorUid
+          && changedKeys().hasOnly(['catName', 'catIds', 'description', 'media', 'keywords', 'updatedAt'])
+          && incoming().updatedAt == request.time)
+        ||
+        // Anyone (including admins) likes / unlikes.
+        (changedKeys().hasOnly(['likes']) && onlySelfToggled('likes'))
+      );
+
+      allow delete: if signedIn() && (uid() == existing().authorUid || isAdmin());
+
+      match /comments/{commentId} {
+        allow read: if true;
+
+        allow create: if canAct()
+          && isValidComment(incoming(), postId)
+          && incoming().authorUid == uid()
+          && incoming().authorName == myProfileName()
+          && incoming().likes.size() == 0
+          && incoming().dislikes.size() == 0
+          && incoming().createdAt == request.time
+          && exists(postDoc(postId));
+
+        // Likes / dislikes: each user can only toggle their own uid.
+        allow update: if canAct()
+          && isValidComment(incoming(), postId)
+          && changedKeys().hasOnly(['likes', 'dislikes'])
+          && onlySelfToggled('likes')
+          && onlySelfToggled('dislikes');
+
+        // Comment author, an admin, or the post's author (when deleting their post).
+        allow delete: if signedIn() && (
+          uid() == existing().authorUid
+          || isAdmin()
+          || (exists(postDoc(postId)) && get(postDoc(postId)).data.authorUid == uid())
+        );
+      }
+    }
+
+    // Collection-group reads (profile comment counts, admin cleanup).
+    match /{path=**}/comments/{commentId} {
+      allow read: if true;
+    }
+
+    match /bans/{userId} {
+      allow read: if isAdmin() || (signedIn() && uid() == userId);
+      allow create, update: if isAdmin() && isValidBan(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // Private messages between two users.
+    match /conversations/{convId} {
+      function isMember() { return signedIn() && uid() in convId.split('_'); }
+      function onlyMyReadChanged() {
+        return incoming().reads.diff(existing().reads).affectedKeys().hasOnly([uid()])
+          && incoming().reads[uid()] == request.time;
+      }
+      function userName(u) { return get(/databases/$(database)/documents/users/$(u)).data.name; }
+
+      allow get: if isMember();
+      // Inbox query: where('members', 'array-contains', uid)
+      allow list: if signedIn() && uid() in resource.data.members;
+
+      allow create: if canAct() && isMember()
+        && isValidConversation(incoming(), convId)
+        && incoming().memberNames[incoming().members[0]] == userName(incoming().members[0])
+        && incoming().memberNames[incoming().members[1]] == userName(incoming().members[1])
+        && incoming().lastSenderUid == uid()
+        && incoming().reads.keys().hasOnly([uid()])
+        && incoming().reads[uid()] == request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isMember() && isValidConversation(incoming(), convId) && (
+        // A new message: preview, sender and time change together.
+        (canAct()
+          && changedKeys().hasOnly(['lastMessage', 'lastSenderUid', 'updatedAt', 'reads'])
+          && incoming().lastSenderUid == uid()
+          && incoming().updatedAt == request.time
+          && onlyMyReadChanged())
+        ||
+        // Marking the conversation as read.
+        (changedKeys().hasOnly(['reads']) && onlyMyReadChanged())
+      );
+
+      match /messages/{messageId} {
+        allow read: if isMember();
+        allow create: if canAct() && isMember()
+          && isValidMessage(incoming())
+          && incoming().senderUid == uid()
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/conversations/$(convId));
+      }
+    }
+
+    match /reports/{reportId} {
+      allow create: if signedIn()
+        && isValidReport(incoming())
+        && incoming().reporterUid == uid()
+        && incoming().targetUid != uid()
+        && reportId == uid() + '_' + incoming().targetType + '_' + incoming().targetId;
+      allow read, delete: if isAdmin();
+    }
+  }
+}
